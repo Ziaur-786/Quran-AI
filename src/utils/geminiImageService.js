@@ -1,16 +1,24 @@
 /**
  * Gemini AI Image Service for Quran AI Status Cards
- * Uses Google Generative AI (Gemini 2.5 Flash Image / Gemini 3.1 Flash Image)
- * to generate spiritual, high-definition status backgrounds for WhatsApp and social cards.
+ * Uses the Gemini Interactions API with Nano Banana image models
+ * strictly with a user-provided API key (no auto-connected key).
  */
 
-import { getSurahThemeCategory, SURAH_THEME_MAP } from './surahImagePrompts';
+import { SURAH_THEME_MAP } from './surahImagePrompts';
 
 // Local storage key for custom user-provided Gemini API key
 const GEMINI_STORAGE_KEY = 'quran_ai_gemini_api_key';
 
+// Current Nano Banana image generation models (in priority order)
+const GEMINI_IMAGE_MODELS = [
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-lite-image',
+  'gemini-3.1-flash-image',
+  'gemini-nano-banana-3',
+];
+
 /**
- * Detailed prompt templates tuned for Google Gemini Native Image Generation
+ * Detailed prompt templates tuned for Gemini Image Generation.
  * Strictly adheres to Islamic guidelines: no living faces, no human depictions, no idols.
  * Focuses on sacred architecture, celestial skies, dawn, dunes, and divine light.
  */
@@ -33,66 +41,161 @@ const GEMINI_SCENE_PROMPTS = {
 };
 
 /**
- * Get the currently active Gemini API key (Automatically resolved from environment, no manual input needed)
+ * Get the user's custom Gemini API key stored in browser localStorage.
  */
-export function getActiveGeminiKey() {
-  const envKey = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) ? import.meta.env.VITE_GEMINI_API_KEY.trim() : '';
-  if (envKey && envKey.length > 10) {
-    return envKey;
-  }
-  if (typeof window !== 'undefined') {
+export function getCustomGeminiKey() {
+  if (typeof window === 'undefined') return '';
+  try {
     const stored = localStorage.getItem(GEMINI_STORAGE_KEY);
-    if (stored && stored.trim().length > 10) {
-      return stored.trim();
-    }
+    return stored && stored.trim().length > 10 ? stored.trim() : '';
+  } catch {
+    return '';
   }
-  return '';
 }
 
 /**
- * Store a custom Gemini API key (optional)
+ * Get the active Gemini API key (strictly user-provided key only; no auto-connected env/server key).
+ */
+export function getActiveGeminiKey() {
+  return getCustomGeminiKey();
+}
+
+/**
+ * Identify key source: 'custom' | 'none'.
+ */
+export function getGeminiKeySource() {
+  return getCustomGeminiKey() ? 'custom' : 'none';
+}
+
+/**
+ * Store or clear a custom Gemini API key in localStorage.
  */
 export function saveGeminiKey(key) {
   if (typeof window === 'undefined') return;
-  if (!key || key.trim().length === 0) {
-    localStorage.removeItem(GEMINI_STORAGE_KEY);
-  } else {
-    localStorage.setItem(GEMINI_STORAGE_KEY, key.trim());
+  try {
+    if (!key || key.trim().length === 0) {
+      localStorage.removeItem(GEMINI_STORAGE_KEY);
+    } else {
+      localStorage.setItem(GEMINI_STORAGE_KEY, key.trim());
+    }
+  } catch (err) {
+    console.warn('[GeminiImageService] Failed to persist key:', err);
   }
 }
 
 /**
- * Check if a Gemini API key is configured (Always true with auto-key)
+ * Clear the custom user-supplied Gemini API key.
  */
-export function hasGeminiKey() {
-  const key = getActiveGeminiKey();
-  return Boolean(key && key.trim().length > 10);
+export function clearCustomGeminiKey() {
+  saveGeminiKey('');
 }
 
 /**
- * Build the Gemini Image prompt for a specific Surah
+ * Check if a user-provided Gemini API key is configured.
+ */
+export function hasGeminiKey() {
+  return Boolean(getCustomGeminiKey());
+}
+
+/**
+ * Build the Gemini Image prompt for a specific Surah.
  */
 export function buildGeminiPrompt(surahNumber, ayahNumber = 1, surahName = '', aspectRatio = 'status') {
   const category = SURAH_THEME_MAP[surahNumber] || 'mosque';
   const baseDescription = GEMINI_SCENE_PROMPTS[category] || GEMINI_SCENE_PROMPTS.mosque;
-  const ratioText = aspectRatio === 'status' ? 'Vertical 9:16 aspect ratio smartphone wallpaper format' : 'Square 1:1 aspect ratio format';
-  
-  return `${ratioText}. High resolution spiritual background image for Quran reflection. Theme: Surah ${surahName || surahNumber}. ${baseDescription}. Clean atmospheric composition with soft vignette, optimal for typography overlay in center, 8k masterpiece, completely no human faces, no living figures, no idols.`;
+  const ratioText = aspectRatio === 'status'
+    ? 'Vertical 9:16 aspect ratio smartphone wallpaper format'
+    : 'Square 1:1 aspect ratio format';
+  const verseLabel = surahName || `Surah ${surahNumber}${ayahNumber ? `:${ayahNumber}` : ''}`;
+
+  return `${ratioText}. High resolution spiritual background image for Quran reflection. Theme: ${verseLabel}. ${baseDescription}. Clean atmospheric composition with soft vignette, optimal for typography overlay in center, 8k masterpiece, completely no human faces, no living figures, no idols.`;
+}
+
+function classifyGeminiError(status, errMsg = '', errorCode = '') {
+  const msgLower = String(errMsg).toLowerCase();
+  const codeLower = String(errorCode).toLowerCase();
+
+  if (
+    status === 402 ||
+    codeLower === 'payment_required' ||
+    msgLower.includes('prepayment credits') ||
+    msgLower.includes('billing')
+  ) {
+    return {
+      isKeyError: true,
+      errorType: 'billing_depleted',
+      friendlyMessage:
+        'Your Gemini API prepayment credits are depleted. Top up credits in Google AI Studio (ai.studio/projects) or enter another API key below.',
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    msgLower.includes('api key') ||
+    msgLower.includes('api_key') ||
+    msgLower.includes('permission') ||
+    msgLower.includes('unauthorized')
+  ) {
+    return {
+      isKeyError: true,
+      errorType: 'invalid_key',
+      friendlyMessage: errMsg || 'Invalid or unauthorized Gemini API key. Please check and enter a valid key.',
+    };
+  }
+
+  if (status === 429 || msgLower.includes('quota') || msgLower.includes('rate limit')) {
+    return {
+      isKeyError: true,
+      errorType: 'quota_exceeded',
+      friendlyMessage: errMsg || 'Gemini API quota exceeded. Wait a moment or enter another API key.',
+    };
+  }
+
+  if (status === 400 && msgLower.includes('key')) {
+    return {
+      isKeyError: true,
+      errorType: 'invalid_key',
+      friendlyMessage: errMsg,
+    };
+  }
+
+  return {
+    isKeyError: false,
+    errorType: 'api_error',
+    friendlyMessage: errMsg || `HTTP ${status}: Failed to generate image`,
+  };
+}
+
+function extractImageUrlFromResponse(data) {
+  // 1. Interactions API timeline steps format
+  const steps = Array.isArray(data?.steps) ? data.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step?.type !== 'model_output' && !Array.isArray(step?.content)) continue;
+    for (const item of step.content || []) {
+      if (item?.type === 'image' && item?.data) {
+        const mimeType = item.mime_type || 'image/jpeg';
+        return `data:${mimeType};base64,${item.data}`;
+      }
+    }
+  }
+
+  // 2. Fallback for generateContent inlineData format
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  for (const part of parts) {
+    if (part?.inlineData?.data) {
+      const mimeType = part.inlineData.mimeType || 'image/jpeg';
+      return `data:${mimeType};base64,${part.inlineData.data}`;
+    }
+  }
+
+  return null;
 }
 
 /**
- * Generate image using Google Gemini native image models
- * Supported Models:
- * - gemini-2.5-flash-image
- * - gemini-3.1-flash-image
- * 
- * @param {Object} options
- * @param {number} options.surahNumber
- * @param {number} options.ayahNumber
- * @param {string} options.surahName
- * @param {string} options.aspectRatio - 'status' (9:16) or 'square' (1:1)
- * @param {string} [options.customKey] - Optional override key
- * @returns {Promise<{ success: boolean, imageUrl?: string, error?: string, prompt?: string, isKeyError?: boolean }>}
+ * Generate image using Gemini Nano Banana models via Interactions API.
+ * Strictly requires a user-entered API key (customKey or localStorage).
  */
 export async function generateGeminiStatusImage({
   surahNumber = 1,
@@ -101,92 +204,97 @@ export async function generateGeminiStatusImage({
   aspectRatio = 'status',
   customKey = ''
 }) {
-  const apiKey = (customKey || getActiveGeminiKey()).trim();
+  const activeKey = (typeof customKey === 'string' ? customKey.trim() : '') || getCustomGeminiKey();
+  const prompt = buildGeminiPrompt(surahNumber, ayahNumber, surahName, aspectRatio);
+  const targetAspect = aspectRatio === 'status' ? '9:16' : '1:1';
 
-  if (!apiKey) {
+  if (!activeKey) {
     return {
       success: false,
-      error: 'Gemini API key is not configured. Please enter your Google AI Studio API key.',
-      isKeyError: true
+      error: 'No Gemini API key connected. Enter your own Google AI Studio API key below to generate Gemini AI backgrounds.',
+      isKeyError: true,
+      errorType: 'missing_key',
+      prompt,
+      keySource: 'none',
     };
   }
 
-  const prompt = buildGeminiPrompt(surahNumber, ayahNumber, surahName, aspectRatio);
+  let lastError = 'Gemini model did not return image data. Please check your API key and billing status.';
 
-  // Models to try in sequence
-  const models = ['gemini-2.5-flash-image', 'gemini-3.1-flash-image'];
-
-  for (const model of models) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
+  for (const model of GEMINI_IMAGE_MODELS) {
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          'x-goog-api-key': activeKey,
         },
         body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: prompt }
-              ]
-            }
-          ]
-        })
+          model,
+          input: prompt,
+          response_format: {
+            type: 'image',
+            mime_type: 'image/jpeg',
+            aspect_ratio: targetAspect,
+            image_size: '1K',
+          },
+        }),
       });
 
       const data = await res.json();
+      const errorObj = Array.isArray(data) ? data[0]?.error : data?.error;
 
-      if (!res.ok || data.error) {
-        const errMsg = data.error?.message || `HTTP ${res.status}: Failed to generate image`;
-        const isKeyError = res.status === 400 || res.status === 403 || errMsg.toLowerCase().includes('api key') || errMsg.toLowerCase().includes('permission');
-        
-        console.warn(`[Gemini Image API error with ${model}]:`, errMsg);
-        // If it's an API key error, don't retry other models with the same broken key
-        if (isKeyError) {
+      if (!res.ok || errorObj) {
+        const rawMsg = errorObj?.message || `HTTP ${res.status}: Failed to generate image`;
+        const classified = classifyGeminiError(res.status, rawMsg, errorObj?.code || errorObj?.status);
+        lastError = classified.friendlyMessage;
+        console.warn(`[Gemini Image API error with ${model}]:`, rawMsg);
+
+        if (classified.isKeyError) {
           return {
             success: false,
-            error: errMsg,
+            error: classified.friendlyMessage,
             isKeyError: true,
-            prompt
+            errorType: classified.errorType,
+            prompt,
+            keySource: 'custom',
           };
         }
-        // Try next model if 404 or other issue
         continue;
       }
 
-      // Check for inline image data in parts
-      const parts = data.candidates?.[0]?.content?.parts || [];
-      for (const part of parts) {
-        if (part.inlineData && part.inlineData.data) {
-          const mimeType = part.inlineData.mimeType || 'image/jpeg';
-          const imageUrl = `data:${mimeType};base64,${part.inlineData.data}`;
-          return {
-            success: true,
-            imageUrl,
-            prompt
-          };
-        }
+      const imageUrl = extractImageUrlFromResponse(data);
+      if (imageUrl) {
+        return {
+          success: true,
+          imageUrl,
+          prompt,
+          keySource: 'custom',
+        };
       }
-
     } catch (err) {
+      lastError = err.message || 'Network error calling Gemini API';
       console.warn(`[Gemini Image network error with ${model}]:`, err);
     }
   }
 
   return {
     success: false,
-    error: 'Gemini model did not return image data. Check if your API key has image generation permissions.',
+    error: lastError,
     isKeyError: false,
-    prompt
+    errorType: 'generation_failed',
+    prompt,
+    keySource: 'custom',
   };
 }
 
 export default {
+  getCustomGeminiKey,
   getActiveGeminiKey,
+  getGeminiKeySource,
   saveGeminiKey,
+  clearCustomGeminiKey,
   hasGeminiKey,
   buildGeminiPrompt,
-  generateGeminiStatusImage
+  generateGeminiStatusImage,
 };
