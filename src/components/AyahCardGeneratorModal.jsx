@@ -1,15 +1,14 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useId } from 'react';
 import { 
   X, 
   Download, 
-  Share2, 
   Copy, 
   Check, 
   Sparkles, 
   Smartphone, 
-  Square, 
   Palette,
   Eye,
+  EyeOff,
   Loader2,
   ImageIcon,
   Layers,
@@ -18,17 +17,19 @@ import {
   ExternalLink,
   AlertCircle,
   Wand2,
-  Sliders
+  Sliders,
+  Trash2
 } from 'lucide-react';
-import { getSurahImageUrl, getSurahThemeCategory } from '../utils/surahImagePrompts';
+import { getSurahThemeCategory } from '../utils/surahImagePrompts';
 import { drawScenicBackground } from '../utils/scenicCanvasRenderer';
 import { getHinglishTranslation } from '../utils/hinglishVerseTranslations';
 import { 
   generateGeminiStatusImage, 
   getActiveGeminiKey, 
+  getCustomGeminiKey,
+  getGeminiKeySource,
   saveGeminiKey, 
-  hasGeminiKey,
-  buildGeminiPrompt 
+  clearCustomGeminiKey
 } from '../utils/geminiImageService';
 
 const WhatsAppIcon = ({ size = 18, className = "" }) => (
@@ -89,7 +90,7 @@ const THEMES = [
 export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
   const [aspectRatio, setAspectRatio] = useState('status'); // 'status' (9:16) | 'square' (1:1)
   const [selectedTheme, setSelectedTheme] = useState('emerald');
-  const [backgroundMode, setBackgroundMode] = useState('gemini'); // 'gemini' | 'geometric' | 'scenic'
+  const [backgroundMode, setBackgroundMode] = useState(() => (getCustomGeminiKey() ? 'gemini' : 'scenic')); // 'gemini' | 'geometric' | 'scenic'
   const [cardGlassOpacity, setCardGlassOpacity] = useState(18); // Default 18% opacity = 82% transparent glass plate so background photo shines through!
   const [isGenerating, setIsGenerating] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -98,11 +99,24 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
   // AI Image generation states
   const [aiImageLoading, setAiImageLoading] = useState(false);
   const [aiErrorMessage, setAiErrorMessage] = useState(null);
-  const [geminiApiKeyInput, setGeminiApiKeyInput] = useState('');
+  const [aiErrorType, setAiErrorType] = useState(null);
+  const [geminiApiKeyInput, setGeminiApiKeyInput] = useState(() => getCustomGeminiKey());
   const [showKeyInput, setShowKeyInput] = useState(false);
-  const [activeKey, setActiveKey] = useState(getActiveGeminiKey());
+  const [revealKey, setRevealKey] = useState(false);
+  const [keyInputError, setKeyInputError] = useState('');
+  const [keyStatusMessage, setKeyStatusMessage] = useState('');
+  const [activeKey, setActiveKey] = useState(() => getActiveGeminiKey());
+  const [keySource, setKeySource] = useState(() => getGeminiKeySource());
+  const [generationNonce, setGenerationNonce] = useState(0);
+
+  const modalTitleId = useId();
+  const keyPanelId = useId();
+  const keyInputId = useId();
+  const keyHintId = useId();
+  const keyErrorId = useId();
 
   const canvasRef = useRef(null);
+  const keyInputRef = useRef(null);
   const aiImageCacheRef = useRef({}); // In-memory cache for loaded background image elements
 
   const currentTheme = THEMES.find(t => t.id === selectedTheme) || THEMES[0];
@@ -110,15 +124,34 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
   const ayahNum = verseData?.ayahNumber || 1;
   const surahThemeCategory = getSurahThemeCategory(surahNum);
 
-  // Synchronize key state when modal opens (Auto-selects active Gemini key)
+  // Synchronize key state when modal opens (never auto-connects external keys)
   useEffect(() => {
     if (isOpen) {
-      const current = getActiveGeminiKey();
+      const current = getCustomGeminiKey();
+      const source = getGeminiKeySource();
       setActiveKey(current);
+      setKeySource(source);
       setGeminiApiKeyInput(current);
-      setShowKeyInput(false); // No manual input needed - auto selected!
+      setBackgroundMode(current ? 'gemini' : 'scenic');
+      setKeyInputError('');
+      setKeyStatusMessage('');
+      setAiErrorMessage(null);
+      setAiErrorType(null);
+      setShowKeyInput(false);
     }
   }, [isOpen]);
+
+  // Dismiss modal with Escape key
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   // Helper: Load image from source (URL or base64 data) into an HTMLImageElement
   const loadImageElement = useCallback((src) => {
@@ -144,6 +177,7 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
 
     setAiImageLoading(true);
     setAiErrorMessage(null);
+    setAiErrorType(null);
 
     try {
       if (backgroundMode === 'gemini') {
@@ -161,8 +195,9 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
           setAiImageLoading(false);
           return imgElem;
         } else {
-          // If Gemini fails (e.g. invalid key or quota), show clear message
+          // If Gemini fails (e.g. missing key, depleted credits, or quota), show clear message
           setAiErrorMessage(result.error || 'Gemini image generation unavailable');
+          setAiErrorType(result.errorType || null);
           if (result.isKeyError) {
             setShowKeyInput(true);
           }
@@ -173,6 +208,7 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
     } catch (err) {
       console.warn('[CardModal] Gemini image load failed:', err);
       setAiErrorMessage(err.message || 'Failed to load background image');
+      setAiErrorType('api_error');
       setAiImageLoading(false);
       return null;
     }
@@ -612,25 +648,58 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
     ctx.restore();
   };
 
-  // Re-generate preview whenever theme, aspect ratio, backgroundMode, cardGlassOpacity or verseData changes
+  const clearGeminiCache = useCallback(() => {
+    Object.keys(aiImageCacheRef.current).forEach((key) => {
+      if (key.startsWith('gemini-')) {
+        delete aiImageCacheRef.current[key];
+      }
+    });
+  }, []);
+
+  // Re-generate preview whenever theme, aspect ratio, backgroundMode, cardGlassOpacity, key, or nonce changes
   useEffect(() => {
     if (isOpen && verseData) {
       generateCanvasImage();
     }
-  }, [isOpen, verseData, selectedTheme, aspectRatio, backgroundMode, activeKey, cardGlassOpacity]);
+  }, [isOpen, verseData, selectedTheme, aspectRatio, backgroundMode, activeKey, cardGlassOpacity, generationNonce, generateCanvasImage]);
 
-  // Save new Gemini API Key
-  const handleSaveGeminiKey = () => {
+  // Save new custom Gemini API Key
+  const handleSaveGeminiKey = (e) => {
+    if (e) e.preventDefault();
     const trimmed = geminiApiKeyInput.trim();
+
+    if (!trimmed || trimmed.length <= 10) {
+      setKeyInputError('Please enter a valid Google AI Studio API key (usually starts with AIza... or AQ....).');
+      setKeyStatusMessage('');
+      keyInputRef.current?.focus();
+      return;
+    }
+
     saveGeminiKey(trimmed);
     setActiveKey(trimmed);
-    setShowKeyInput(false);
+    setKeySource('custom');
+    setKeyInputError('');
     setAiErrorMessage(null);
-    // Invalidate cache for gemini so it regenerates with the new key
-    const width = 1080;
-    const height = aspectRatio === 'status' ? 1920 : 1080;
-    delete aiImageCacheRef.current[`gemini-${surahNum}-${ayahNum}-${width}x${height}`];
-    generateCanvasImage();
+    setAiErrorType(null);
+    setKeyStatusMessage('Custom API key saved. Generating image...');
+    setShowKeyInput(false);
+    clearGeminiCache();
+    setGenerationNonce((n) => n + 1);
+  };
+
+  // Remove custom API key completely (no fallback auto-key)
+  const handleClearCustomKey = () => {
+    clearCustomGeminiKey();
+    setGeminiApiKeyInput('');
+    setActiveKey('');
+    setKeySource('none');
+    setKeyInputError('');
+    setAiErrorMessage(null);
+    setAiErrorType(null);
+    setKeyStatusMessage('API key removed. No Gemini key is connected.');
+    setShowKeyInput(true);
+    clearGeminiCache();
+    setGenerationNonce((n) => n + 1);
   };
 
   // Regenerate fresh AI variation
@@ -643,8 +712,10 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
 
     setPreviewDataUrl(null);
     setAiErrorMessage(null);
-    generateCanvasImage();
-  }, [verseData, backgroundMode, surahNum, ayahNum, aspectRatio, generateCanvasImage]);
+    setAiErrorType(null);
+    setKeyStatusMessage('');
+    setGenerationNonce((n) => n + 1);
+  }, [verseData, backgroundMode, surahNum, ayahNum, aspectRatio]);
 
   // Download HD PNG
   const handleDownload = async () => {
@@ -744,9 +815,47 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
 
   if (!isOpen || !verseData) return null;
 
+  const isKeyFailure = Boolean(
+    aiErrorMessage &&
+    ['missing_key', 'invalid_key', 'billing_depleted', 'quota_exceeded'].includes(aiErrorType)
+  );
+  const connectionStatus = (() => {
+    if (aiErrorType === 'billing_depleted') {
+      return {
+        label: 'Credits Depleted',
+        badgeClass: 'bg-red-500/15 border-red-500/35 text-red-200',
+        dotClass: 'bg-red-400',
+      };
+    }
+    if (isKeyFailure) {
+      return {
+        label: 'API Key Needed',
+        badgeClass: 'bg-amber-500/15 border-amber-500/35 text-amber-200',
+        dotClass: 'bg-amber-400',
+      };
+    }
+    if (keySource === 'custom') {
+      return {
+        label: 'Custom Key Active',
+        badgeClass: 'bg-emerald-500/20 border-emerald-500/30 text-emerald-300',
+        dotClass: 'bg-emerald-400 animate-pulse',
+      };
+    }
+    return {
+      label: 'Key Not Connected',
+      badgeClass: 'bg-amber-500/15 border-amber-500/35 text-amber-200',
+      dotClass: 'bg-amber-400',
+    };
+  })();
+
   return (
     <div className="fixed inset-0 z-[100] flex items-start sm:items-center justify-center p-2 sm:p-5 bg-black/90 backdrop-blur-md animate-fade-in overflow-y-auto pt-12 sm:pt-6 pb-20 sm:pb-6">
-      <div className="bg-[#071b12] border border-[#C5A059]/40 w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] sm:max-h-[90vh] my-auto animate-fade-in-up">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={modalTitleId}
+        className="bg-[#071b12] border border-[#C5A059]/40 w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] sm:max-h-[90vh] my-auto animate-fade-in-up"
+      >
         
         {/* Modal Header */}
         <div className="flex items-center justify-between px-5 sm:px-6 py-3.5 sm:py-4 border-b border-[#C5A059]/25 bg-[#092218]/90">
@@ -755,7 +864,7 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
               <Sparkles size={20} />
             </span>
             <div>
-              <h3 className="font-outfit font-bold text-sm sm:text-lg text-white flex items-center gap-2">
+              <h3 id={modalTitleId} className="font-outfit font-bold text-sm sm:text-lg text-white flex items-center gap-2">
                 WhatsApp Status & Story Card
                 {backgroundMode === 'gemini' && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-gradient-to-r from-amber-500/20 to-emerald-500/20 border border-[#C5A059]/40 text-[#C5A059] font-medium hidden sm:inline-block">
@@ -769,9 +878,11 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
             </div>
           </div>
 
-          <button 
+          <button
+            type="button"
             onClick={onClose}
-            className="p-2 rounded-xl bg-[#061610]/60 border border-[#C5A059]/20 text-[#F5F1E6]/70 hover:text-white hover:bg-[#C5A059]/15 transition-all"
+            aria-label="Close modal"
+            className="p-2 rounded-xl bg-[#061610]/60 border border-[#C5A059]/20 text-[#F5F1E6]/70 hover:text-white hover:bg-[#C5A059]/15 transition-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#C5A059]"
             title="Close"
           >
             <X size={18} />
@@ -895,25 +1006,44 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
 
               {/* Gemini / Scenic Info Box */}
               {backgroundMode === 'gemini' && (
-                <div className="p-3 rounded-2xl bg-gradient-to-r from-emerald-950/60 to-[#071F14] border border-[#C5A059]/30 space-y-2">
-                  <div className="flex items-center justify-between">
+                <div className="p-3 rounded-2xl bg-gradient-to-r from-emerald-950/60 to-[#071F14] border border-[#C5A059]/30 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs text-[#C5A059] font-medium">
                       <Wand2 size={13} />
                       <span>Scene: <strong className="text-white">{surahThemeCategory}</strong></span>
                       <span className="text-[10px] text-[#F5F1E6]/50">· Surah {surahNum}</span>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 flex items-center gap-1 font-medium">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                        Auto-Connected
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`text-[10px] px-2 py-0.5 rounded-full border flex items-center gap-1 font-medium ${connectionStatus.badgeClass}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full ${connectionStatus.dotClass}`}></span>
+                        {connectionStatus.label}
                       </span>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowKeyInput((prev) => !prev);
+                          setKeyInputError('');
+                        }}
+                        aria-expanded={showKeyInput}
+                        aria-controls={keyPanelId}
+                        className={`text-[10px] px-2.5 py-1 rounded-lg border transition-all flex items-center gap-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#C5A059] ${
+                          showKeyInput || keySource === 'custom'
+                            ? 'bg-[#C5A059]/25 border-[#C5A059] text-[#FFE8A3] font-semibold'
+                            : 'bg-[#061A12] border-[#C5A059]/30 text-[#C5A059] hover:bg-[#C5A059]/15'
+                        }`}
+                        title="Enter or change your separate Gemini API key"
+                      >
+                        <Key size={10} />
+                        {keySource === 'custom' ? 'Change Key' : 'API Key'}
+                      </button>
 
                       <button
                         type="button"
                         onClick={handleRegenerate}
                         disabled={aiImageLoading}
-                        className="text-[10px] px-2.5 py-1 rounded-lg bg-[#C5A059]/15 border border-[#C5A059]/30 text-[#C5A059] hover:bg-[#C5A059]/25 transition-all flex items-center gap-1 disabled:opacity-50"
+                        className="text-[10px] px-2.5 py-1 rounded-lg bg-[#C5A059]/15 border border-[#C5A059]/30 text-[#C5A059] hover:bg-[#C5A059]/25 transition-all flex items-center gap-1 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#C5A059]"
                         title="Generate a fresh variation with Gemini AI"
                       >
                         <RefreshCw size={10} className={aiImageLoading ? 'animate-spin' : ''} />
@@ -922,14 +1052,126 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
                     </div>
                   </div>
 
-                  {aiErrorMessage && (
-                    <div className="p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-1.5 text-[10px] text-amber-200">
-                      <AlertCircle size={12} className="shrink-0 mt-0.5 text-amber-400" />
-                      <div>
-                        <span>{aiErrorMessage}</span>
-                        <p className="text-[9px] text-[#F5F1E6]/60 mt-0.5">
-                          Shown using atmospheric scenic mode.
+                  {/* Separate Custom Gemini API Key Panel */}
+                  {showKeyInput && (
+                    <form
+                      id={keyPanelId}
+                      onSubmit={handleSaveGeminiKey}
+                      noValidate
+                      className="p-2.5 rounded-xl bg-[#04140d]/95 border border-[#C5A059]/35 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor={keyInputId}
+                          className="text-[11px] font-semibold text-[#FFE8A3] flex items-center gap-1.5"
+                        >
+                          <Key size={12} className="text-[#C5A059]" />
+                          Custom Gemini API Key
+                        </label>
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[10px] text-[#C5A059] hover:text-[#FFE8A3] underline inline-flex items-center gap-1"
+                        >
+                          Get Key <ExternalLink size={10} />
+                        </a>
+                      </div>
+
+                      <p id={keyHintId} className="text-[10px] text-[#F5F1E6]/60 leading-relaxed">
+                        Apni khud ki Google AI Studio API key daalein (sirf aapke browser me save hogi — koi key auto-connected nahi hai). Image generation needs active AI Studio billing credits.
+                      </p>
+
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          ref={keyInputRef}
+                          id={keyInputId}
+                          name="geminiApiKey"
+                          type={revealKey ? 'text' : 'password'}
+                          value={geminiApiKeyInput}
+                          onChange={(e) => {
+                            setGeminiApiKeyInput(e.target.value);
+                            if (keyInputError) setKeyInputError('');
+                          }}
+                          placeholder="Paste Gemini API key (AIza... or AQ....)"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          aria-invalid={keyInputError ? 'true' : undefined}
+                          aria-describedby={keyInputError ? `${keyHintId} ${keyErrorId}` : keyHintId}
+                          className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[#061A12] border border-[#C5A059]/35 text-base sm:text-xs text-white placeholder:text-[#F5F1E6]/35 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#C5A059]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setRevealKey((prev) => !prev)}
+                          aria-pressed={revealKey}
+                          aria-label={revealKey ? 'Hide API key' : 'Show API key'}
+                          className="p-2 rounded-lg bg-[#061A12] border border-[#C5A059]/30 text-[#F5F1E6]/70 hover:text-white hover:border-[#C5A059]/60 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#C5A059]"
+                          title={revealKey ? 'Hide API key' : 'Show API key'}
+                        >
+                          {revealKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+
+                      {keyInputError && (
+                        <p id={keyErrorId} role="alert" className="text-[10px] text-red-300 flex items-center gap-1">
+                          <AlertCircle size={11} className="shrink-0" />
+                          <span>{keyInputError}</span>
                         </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <button
+                          type="submit"
+                          disabled={aiImageLoading}
+                          className="px-3 py-1.5 rounded-lg bg-[#C5A059] hover:bg-[#d8b46c] text-[#041710] font-bold text-[11px] flex items-center gap-1.5 transition-all disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#FFE8A3]"
+                        >
+                          <Check size={12} />
+                          Save & Generate
+                        </button>
+
+                        {keySource === 'custom' && (
+                          <button
+                            type="button"
+                            onClick={handleClearCustomKey}
+                            disabled={aiImageLoading}
+                            className="px-2.5 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-200 text-[11px] font-medium flex items-center gap-1 transition-all disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-red-400"
+                          >
+                            <Trash2 size={11} />
+                            Remove Key
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+
+                  {keyStatusMessage && !aiErrorMessage && (
+                    <div role="status" className="p-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-200 flex items-center gap-1.5">
+                      <Check size={12} className="shrink-0 text-emerald-400" />
+                      <span>{keyStatusMessage}</span>
+                    </div>
+                  )}
+
+                  {aiErrorMessage && (
+                    <div role="alert" className="p-2 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-1.5 text-[10px] text-amber-200">
+                      <AlertCircle size={12} className="shrink-0 mt-0.5 text-amber-400" />
+                      <div className="space-y-1">
+                        <span>{aiErrorMessage}</span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[9px] text-[#F5F1E6]/60">
+                            Shown using atmospheric scenic mode.
+                          </span>
+                          {!showKeyInput && (
+                            <button
+                              type="button"
+                              onClick={() => setShowKeyInput(true)}
+                              className="text-[9px] text-[#FFE8A3] underline hover:text-white font-semibold"
+                            >
+                              Enter another API key
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1040,6 +1282,7 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
             {/* Actions: WhatsApp Share, Download, Copy */}
             <div className="space-y-2 pt-1 sm:pt-2">
               <button
+                type="button"
                 onClick={handleWhatsAppShare}
                 disabled={isGenerating || aiImageLoading}
                 className="w-full py-3 px-4 rounded-2xl bg-[#25D366] hover:bg-[#20ba59] text-[#061610] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40 hover:scale-[1.01] active:scale-95 transition-all disabled:opacity-60"
@@ -1050,6 +1293,7 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
 
               <div className="grid grid-cols-2 gap-2">
                 <button
+                  type="button"
                   onClick={handleDownload}
                   disabled={isGenerating || aiImageLoading}
                   className="py-2 px-3 rounded-xl bg-[#0c2e22] hover:bg-[#0f3d2e] border border-[#C5A059]/40 text-[#C5A059] font-semibold text-xs flex items-center justify-center gap-1.5 transition-all disabled:opacity-60"
@@ -1059,6 +1303,7 @@ export default function AyahCardGeneratorModal({ isOpen, onClose, verseData }) {
                 </button>
 
                 <button
+                  type="button"
                   onClick={handleCopy}
                   disabled={aiImageLoading}
                   className="py-2 px-3 rounded-xl bg-[#061a13] hover:bg-[#0c2e22] border border-[#C5A059]/25 text-[#F5F1E6]/80 font-semibold text-xs flex items-center justify-center gap-1.5 transition-all disabled:opacity-60"
